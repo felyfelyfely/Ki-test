@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
+<meta name="theme-color" content="#15171c">
+<title>Erzählwelten</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#15171c;color:#e8e6e1;font:16px/1.55 system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column}
+header{display:flex;gap:8px;align-items:center;padding:8px 10px;border-bottom:1px solid #2c2f38}
+header h1{flex:1;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button,input,textarea,select{font:inherit;color:inherit;background:#23262e;border:1px solid #383c47;border-radius:10px;padding:8px 12px}
+button{cursor:pointer}button.main{background:#4a63c8;border-color:#4a63c8}button.danger{color:#ff8a80}button:disabled{opacity:.5}
+input,textarea,select{width:100%}textarea{resize:vertical}
+main{flex:1;display:flex;min-height:0}
+.col{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+.scroll{flex:1;overflow-y:auto;padding:12px}
+.msg{white-space:pre-wrap;margin-bottom:14px;overflow-wrap:anywhere}
+.msg.user{background:#2a3354;border-radius:12px;padding:8px 12px;margin-left:36px}
+.msg.ooc{border:1px dashed #777;opacity:.8}
+.bar{display:flex;gap:8px;padding:8px 10px;align-items:flex-end;border-top:1px solid #2c2f38}
+.bar textarea{resize:none}
+#side{border-left:1px solid #2c2f38;display:none}
+.card{background:#1d2027;border:1px solid #30333d;border-radius:12px;padding:10px;margin-bottom:10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+label{display:block;font-size:13px;color:#a9adb8;margin:10px 0 3px}
+summary{cursor:pointer;font-weight:600}
+.check{display:flex;gap:8px;align-items:center}.check input{width:auto}
+.note{position:fixed;left:10px;right:10px;bottom:10px;background:#3a2b2b;border:1px solid #a55;border-radius:10px;padding:12px;z-index:9}
+.hint{color:#a9adb8;font-size:13px;margin:6px 0}
+@media(min-width:700px){body.playing #side{display:flex}body.playing #sheetBtn{display:none}}
+</style>
+</head>
+<body>
+<header>
+  <button id="backBtn" aria-label="Zurück">←</button>
+  <h1 id="title"></h1>
+  <button id="sheetBtn">Bögen</button>
+  <button id="setBtn" aria-label="Einstellungen">⚙</button>
+</header>
+<main>
+  <div class="col" id="left"></div>
+  <div class="col" id="side"></div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter(k => k !== null && k !== undefined));
+  return e;
+}
+const btn = (text, onclick, className = "") => el("button", {textContent: text, onclick, className});
+function sure(text, action) {
+  let armed = false;
+  const b = btn(text, () => {
+    if (armed) { armed = false; b.textContent = text; return action(); }
+    armed = true; b.textContent = "Wirklich? Nochmal tippen";
+    setTimeout(() => { armed = false; b.textContent = text; }, 4000);
+  }, "danger");
+  return b;
+}
+function note(text) {
+  const n = el("div", {className: "note", textContent: text + " (antippen zum Schließen)"});
+  n.onclick = () => n.remove();
+  document.body.append(n);
+}
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
+/* ---------- Speicher ---------- */
+let db;
+function openDB() {
+  return new Promise((ok, fail) => {
+    const r = indexedDB.open("erzaehlwelten", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("stories", {keyPath: "id"});
+    r.onsuccess = () => ok(db = r.result);
+    r.onerror = () => fail(r.error);
+  });
+}
+function tx(mode, fn) {
+  return new Promise((ok, fail) => {
+    const t = db.transaction("stories", mode);
+    const req = fn(t.objectStore("stories"));
+    t.oncomplete = () => ok(req.result);
+    t.onerror = t.onabort = () => fail(t.error);
+  });
+}
+const allStories = () => tx("readonly", s => s.getAll());
+const putStory = st => { st.updated = Date.now(); return tx("readwrite", s => s.put(st)); };
+const delStory = id => tx("readwrite", s => s.delete(id));
+const save = st => putStory(st).catch(e => note("Speichern fehlgeschlagen: " + e.message));
+
+const defaults = {base: "https://openrouter.ai/api/v1", key: "", model: "", history: 30, length: "mittel"};
+let settings = {...defaults};
+try { Object.assign(settings, JSON.parse(localStorage.getItem("ew-settings") || "{}")); } catch {}
+
+const newStory = () => ({id: uid(), name: "Neue Geschichte", world: "", player: "", rules: "", schedule: "",
+  day: "Tag 1", time: "08:00", place: "", summary: "", threads: "", characters: [], messages: []});
+
+/* ---------- Ansichten ---------- */
+let story = null, view = "home", busy = null;
+
+function show(v) {
+  view = v;
+  document.body.classList.toggle("playing", v === "play");
+  $("backBtn").hidden = v === "home";
+  $("sheetBtn").hidden = v !== "play";
+  $("title").textContent = v === "settings" ? "Einstellungen" : story ? story.name : "Erzählwelten";
+  $("left").replaceChildren(); $("side").replaceChildren();
+  ({home: renderHome, play: renderPlay, sheets: () => renderSheets($("left")), settings: renderSettings})[v]();
+}
+$("backBtn").onclick = () => {
+  if (view === "play") { busy?.abort(); story = null; show("home"); }
+  else show(story ? "play" : "home");
+};
+$("sheetBtn").onclick = () => show("sheets");
+$("setBtn").onclick = () => show("settings");
+
+async function renderHome() {
+  const box = el("div", {className: "scroll"});
+  $("left").append(box);
+  box.append(btn("+ Neue Geschichte", async () => { story = newStory(); await save(story); show("sheets"); }, "main"));
+  const list = (await allStories()).sort((a, b) => b.updated - a.updated);
+  if (view !== "home") return;
+  if (!list.length) box.append(el("p", {className: "hint", textContent: "Noch keine Geschichte. Trag zuerst unter ⚙ deinen API-Schlüssel und ein Modell ein."}));
+  for (const s of list) box.append(el("div", {className: "card"},
+    el("strong", {textContent: s.name}),
+    el("div", {className: "hint", textContent: `${s.day}, ${s.time} · ${s.messages.length} Beiträge`}),
+    el("div", {className: "row"},
+      btn("Fortsetzen", () => { story = s; show("play"); }, "main"),
+      btn("Als Vorlage kopieren", async () => {
+        const c = structuredClone(s);
+        Object.assign(c, {id: uid(), name: s.name + " (Kopie)", messages: [], summary: "", threads: "", day: "Tag 1", time: "08:00"});
+        await save(c); show("home");
+      }),
+      sure("Löschen", async () => { await delStory(s.id); show("home"); }))));
+}
+
+function renderPlay() {
+  const s = story;
+  const log = el("div", {className: "scroll", id: "log"});
+  const input = el("textarea", {rows: 2, id: "input", placeholder: "Was tust du?"});
+  const ooc = el("input", {type: "checkbox", id: "ooc"});
+  $("left").append(log,
+    el("div", {className: "row", style: "padding:0 10px 6px"},
+      el("label", {className: "check"}, ooc, "Außerhalb der Geschichte"),
+      btn("↻ Neu erzählen", regenerate),
+      sure("Letzten Zug löschen", undo)),
+    el("div", {className: "bar"}, input,
+      el("button", {id: "send", className: "main", textContent: busy ? "Stopp" : "➤", onclick: () => busy ? busy.abort() : send(s, input, ooc.checked)})));
+  drawLog();
+  if (innerWidth >= 700) renderSheets($("side"));
+}
+
+function drawLog() {
+  const log = $("log");
+  if (!log || !story) return;
+  log.replaceChildren(...story.messages.map(m => el("div", {className: `msg ${m.role}${m.ooc ? " ooc" : ""}`, textContent: m.content})));
+  if (!story.messages.length) log.append(el("p", {className: "hint", textContent: story.world || story.player ? "Alles bereit. Schreib deinen ersten Zug." : "Beschreib in den Bögen deine Welt und Figur, oder schreib einfach los."}));
+  log.scrollTop = log.scrollHeight;
+}
+
+/* ---------- Bögen ---------- */
+function field(obj, key, label, rows) {
+  const input = el(rows ? "textarea" : "input", {value: obj[key] || ""});
+  if (rows) input.rows = rows;
+  const st = story;
+  input.onchange = () => { obj[key] = input.value; save(st); if (!st.messages.length) drawLog(); if (obj === st && key === "name") $("title").textContent = st.name; };
+  return el("div", {}, el("label", {textContent: label}), input);
+}
+function toggle(key, label) {
+  const st = story, box = el("input", {type: "checkbox", checked: st[key] !== false});
+  box.onchange = () => { st[key] = box.checked; save(st); };
+  return el("label", {className: "check"}, box, label);
+}
+function section(title, open, ...kids) {
+  return el("details", {className: "card", open}, el("summary", {textContent: title}), ...kids);
+}
+function renderSheets(target) {
+  const s = story;
+  const chars = el("div");
+  const drawChars = () => chars.replaceChildren(...s.characters.map(c => {
+    const present = el("input", {type: "checkbox", checked: c.present});
+    present.onchange = () => { c.present = present.checked; save(s); };
+    return section(c.name || "Ohne Namen", !c.name,
+      field(c, "name", "Name"),
+      el("label", {className: "check"}, present, "Gerade in der Szene"),
+      field(c, "description", "Aussehen und Charakter", 3),
+      field(c, "relation", "Verhältnis zu deiner Figur", 2),
+      field(c, "knows", "Was diese Figur weiß", 3),
+      field(c, "status", "Aktueller Zustand", 2),
+      el("div", {className: "row"}, sure("Figur löschen", () => {
+        s.characters = s.characters.filter(x => x !== c); save(s); drawChars();
+      })));
+  }));
+  drawChars();
+  target.append(el("div", {className: "scroll"},
+    section("Geschichte und Welt", !s.world, field(s, "name", "Titel"), field(s, "world", "Welt und Ausgangslage", 5),
+      field(s, "player", "Deine Figur", 3), field(s, "rules", "Regeln", 5), toggle("rulesOn", "Regeln aktiv"),
+      field(s, "schedule", "Zeitplan und Abläufe", 5), toggle("scheduleOn", "Zeitplan aktiv")),
+    section("Jetzt gerade", true, field(s, "day", "Tag"), field(s, "time", "Uhrzeit"), field(s, "place", "Ort")),
+    section("Figuren", true, chars, el("div", {className: "row"}, btn("+ Figur", () => {
+      s.characters.push({id: uid(), name: "", present: true}); save(s); drawChars();
+    }))),
+    section("Gedächtnis", false, field(s, "summary", "Was bisher geschah", 6), field(s, "threads", "Offene Fäden", 4))));
+}
+
+/* ---------- KI ---------- */
+function buildPrompt(s) {
+  const recent = s.messages.slice(-6).map(m => m.content.toLowerCase()).join(" ");
+  const relevant = c => c.present || (c.name && recent.includes(c.name.toLowerCase()));
+  const sheet = c => [`### ${c.name}${c.present ? " (in der Szene)" : " (nicht anwesend)"}`, c.description,
+    c.relation && "Verhältnis: " + c.relation, c.knows && "Weiß: " + c.knows, c.status && "Zustand: " + c.status].filter(Boolean).join("\n");
+  const words = {kurz: 120, mittel: 250, lang: 500}[settings.length] || 250;
+  const parts = [
+    `Du bist der Erzähler eines interaktiven Rollenspiels. Schreibe auf Deutsch in der zweiten Person, etwa ${words} Wörter.
+Entscheide nie, was die Figur des Spielers sagt, denkt oder tut. Ende so, dass der Spieler reagieren kann.
+Halte dich an die Bögen. Erfinde keine neuen Regeln oder Zeiten. Figuren wissen nur, was sie erfahren haben.
+Nachrichten mit [OOC] sind Hinweise außerhalb der Geschichte: Antworte kurz und sachlich, ohne die Handlung fortzuführen.`,
+    ["Welt", s.world], ["Figur des Spielers", s.player], ["Regeln", s.rulesOn === false ? "Derzeit gelten keine festen Regeln." : s.rules],
+    ["Zeitplan", s.scheduleOn === false ? "Derzeit gilt kein fester Zeitplan." : s.schedule],
+    ["Jetzt", `${s.day}, ${s.time}${s.place ? ", " + s.place : ""}`],
+    ["Was bisher geschah", s.summary], ["Offene Fäden", s.threads],
+    ["Figuren", s.characters.filter(relevant).map(sheet).join("\n\n")],
+    ["Weitere bekannte Figuren", s.characters.filter(c => !relevant(c)).map(c => c.name).join(", ")]
+  ];
+  return parts.map(p => typeof p === "string" ? p : p[1] ? `## ${p[0]}\n${p[1]}` : "").filter(Boolean).join("\n\n");
+}
+
+async function ask(s, messages) {
+  if (!settings.key || !settings.model) throw new Error("Bitte unter ⚙ API-Schlüssel und Modell eintragen.");
+  busy = new AbortController();
+  if ($("send")) $("send").textContent = "Stopp";
+  const wait = el("div", {className: "msg hint", textContent: "Die Geschichte wird weitergeschrieben …"});
+  $("log")?.append(wait); wait.scrollIntoView();
+  try {
+    const history = messages.slice(-Math.max(2, Number(settings.history) || 30))
+      .map(m => ({role: m.role, content: (m.ooc && m.role === "user" ? "[OOC] " : "") + m.content}));
+    const res = await fetch(settings.base.replace(/\/+$/, "") + "/chat/completions", {
+      method: "POST", signal: busy.signal,
+      headers: {"Content-Type": "application/json", Authorization: "Bearer " + settings.key},
+      body: JSON.stringify({model: settings.model, messages: [{role: "system", content: buildPrompt(s)}, ...history]})
+    });
+    if (!res.ok) throw new Error(`Fehler ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    const text = (await res.json()).choices?.[0]?.message?.content;
+    if (!text) throw new Error("Leere Antwort. Vielleicht hat der Anbieter den Inhalt abgelehnt.");
+    return text;
+  } finally {
+    busy = null; wait.remove();
+    if ($("send")) $("send").textContent = "➤";
+  }
+}
+const report = e => { if (e.name !== "AbortError") note(e.message); };
+
+async function send(s, input, ooc) {
+  const content = input.value.trim();
+  if (!content || busy) return;
+  const mine = {role: "user", content, ooc};
+  s.messages.push(mine); input.value = ""; drawLog();
+  try {
+    const text = await ask(s, s.messages);
+    s.messages.push({role: "assistant", content: text, ooc});
+    await save(s);
+  } catch (e) {
+    s.messages = s.messages.filter(m => m !== mine);
+    input.value = content; report(e);
+  }
+  if (story === s) drawLog();
+}
+async function regenerate() {
+  const s = story;
+  if (busy || s.messages.at(-1)?.role !== "assistant") return;
+  const old = s.messages.pop(); drawLog();
+  try { s.messages.push({...old, content: await ask(s, s.messages)}); await save(s); }
+  catch (e) { s.messages.push(old); report(e); }
+  if (story === s) drawLog();
+}
+async function undo() {
+  if (busy || !story.messages.length) return;
+  if (story.messages.at(-1).role === "assistant") story.messages.pop();
+  if (story.messages.at(-1)?.role === "user") story.messages.pop();
+  await save(story); drawLog();
+}
+
+/* ---------- Einstellungen und Backup ---------- */
+function setting(key, label, type = "text") {
+  const input = el("input", {type, value: settings[key], autocomplete: "off"});
+  input.onchange = () => {
+    settings[key] = input.value.trim();
+    try { localStorage.setItem("ew-settings", JSON.stringify(settings)); } catch { note("Einstellung nicht gespeichert."); }
+  };
+  return el("div", {}, el("label", {textContent: label}), input);
+}
+function renderSettings() {
+  const file = el("input", {type: "file", accept: ".json,application/json"});
+  file.onchange = async () => {
+    try {
+      const data = JSON.parse(await file.files[0].text());
+      if (!Array.isArray(data) || !data.every(s => s.id && Array.isArray(s.messages) && Array.isArray(s.characters))) throw new Error("Das ist kein Backup dieser App.");
+      const have = new Set((await allStories()).map(s => s.id));
+      for (const s of data) await putStory(have.has(s.id) ? {...s, id: uid(), name: s.name + " (Backup)"} : s);
+      note(data.length + " Geschichten eingelesen.");
+    } catch (e) { note("Import fehlgeschlagen: " + e.message); }
+  };
+  $("left").append(el("div", {className: "scroll"},
+    el("div", {className: "card"},
+      setting("base", "API-Adresse (OpenAI-kompatibel)"),
+      setting("key", "API-Schlüssel", "password"),
+      setting("model", "Modellname, genau wie beim Anbieter"),
+      setting("length", "Länge: kurz, mittel oder lang"),
+      setting("history", "So viele letzte Beiträge mitschicken", "number")),
+    el("div", {className: "card"},
+      el("strong", {textContent: "Backup"}),
+      el("div", {className: "hint", textContent: "Enthält alle Geschichten, aber nicht den API-Schlüssel."}),
+      el("div", {className: "row"}, btn("Backup herunterladen", async () => {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(await allStories())], {type: "application/json"}));
+        el("a", {href: url, download: "erzaehlwelten-backup.json"}).click();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      })),
+      el("label", {textContent: "Backup einlesen"}), file)));
+}
+
+matchMedia("(min-width:700px)").addEventListener("change", () => { if (view === "play" && !busy) show("play"); });
+openDB().then(() => show("home")).catch(e => { $("left").textContent = "Speicher nicht verfügbar: " + e.message; });
+</script>
+</body>
+</html>
